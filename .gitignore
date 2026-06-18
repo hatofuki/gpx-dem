@@ -1,0 +1,13 @@
+/target
+**/target
+node_modules
+web/dist
+web/src/wasm-pkg
+.dem-cache
+.idea/
+.codex/
+.agents/
+.wrangler/
+.env*
+!.env.example
+.DS_Store

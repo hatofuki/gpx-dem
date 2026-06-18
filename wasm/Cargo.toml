@@ -1,0 +1,15 @@
+[package]
+name = "gpxdem-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "gpxdem-core の WASM バインディング（ブラウザ用）。"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+gpxdem-core = { path = "../core" }
+wasm-bindgen = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde-wasm-bindgen = "0.6"

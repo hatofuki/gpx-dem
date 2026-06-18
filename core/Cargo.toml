@@ -1,0 +1,9 @@
+[package]
+name = "gpxdem-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GPX 標高を DEM（地形モデル）で補正する純ロジック。CLI / WASM で共有する。"
+
+[dependencies]
+quick-xml = "0.36"

@@ -1,0 +1,15 @@
+[package]
+name = "gpxdem-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GPX の標高を国土地理院 DEM で補正するコマンドラインツール。"
+
+[[bin]]
+name = "dem-fix"
+path = "src/main.rs"
+
+[dependencies]
+gpxdem-core = { path = "../core" }
+clap = { version = "4", features = ["derive"] }
+ureq = "2"
