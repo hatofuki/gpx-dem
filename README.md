@@ -57,7 +57,7 @@ cargo run -p gpxdem-cli -- track.gpx -o track-dem.gpx
 ブラウザ内で完結（GPX をサーバに送らない）。core を WASM 化し、DEM タイルは JS が直接 fetch
 （GSI タイルは CORS 許可 `access-control-allow-origin: *` を確認済み）。
 
-**デプロイ済み環境**: [hatofuki.com/apps/gpx-dev](https://www.hatofuki.com/apps/gpx-dev) でそのまま使用できる（インストール不要）。
+**デプロイ済み環境**: [hatofuki.com/apps/gpx-dem](https://www.hatofuki.com/apps/gpx-dem) でそのまま使用できる（インストール不要）。
 
 ### Web アプリのビルド
 
