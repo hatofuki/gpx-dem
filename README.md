@@ -33,16 +33,23 @@ cargo run -p gpxdem-cli -- <in.gpx> -o <out.gpx>
 # 例
 cargo run -p gpxdem-cli -- track.gpx -o track-dem.gpx
 
+# オプション指定で SRTM 方式（オフライン対応・キャッシュ優先）にする場合
+cargo run -p gpxdem-cli -- track.gpx -o track-dem.gpx --global-source srtm
+
 # release build 済みの場合
 ./target/release/dem-fix track.gpx -o track-dem.gpx
 ```
-- DEM は **dem5a（5m, z15）を優先し、無ければ dem10b（10m, z14）にフォールバック**。
-- DEM タイルは `<出力先>/.dem-cache`（`--cache` で変更可）にキャッシュ。
+- 日本国内は **dem5a（5m, z15）を優先し、無ければ dem（10m, z14）にフォールバック**します。
+- 日本国外はデフォルトで **Open-Meteo API (Copernicus DEM 30m)** を利用して一括スナップします。
+  `--global-source srtm` オプションを指定した場合は、**SRTM-1 (30m)** のローカルキャッシュ方式に切り替わります。
+- DEM データは `<出力先>/.dem-cache`（`--cache` で変更可）にキャッシュされます。
+  - 日本国内（地理院タイル）: `.txt` テキストファイルとしてキャッシュ。
+  - 日本国外（SRTM HGT）: `--global-source srtm` 使用時、`.dem-cache/srtm` 内に非圧縮 `.hgt` バイナリとしてキャッシュ。
 - 補正されるのは `<trkpt>` の標高のみ。`<wpt>`・時刻・緯度経度・その他の値は不変。
   既存の `<ele>` は置換し、**`<ele>` が無い点は DEM 標高を挿入**。
 - **`<metadata>` が無いファイルには `<metadata><time>`（先頭点の時刻）を補完**する（既存 metadata は不変・二重化しない）。
   `<trk><name>` は補完しない。
-- DEM が取得できない点（範囲外・海面の欠測）は元の標高を維持（無ければ無いまま）。
+- DEM が取得できない点（範囲外・海面の欠測など）は元の標高を維持（無ければ無いまま）。
 
 実測（同じ GPS ロガーの同一山行 GPX）:
 | 端末 | 累積登り 補正前→後 |
@@ -81,5 +88,12 @@ Cloudflare Pages へ手動デプロイする場合は [docs/cloudflare-pages-dep
 補正後の GPX は「補正後 GPX をダウンロード」から保存できる。
 
 ## DEM データ・出典
-**国土地理院** 標高タイル（ https://cyberjapandata.gsi.go.jp/xyz/{dem5a|dem}/{z}/{x}/{y}.txt ）を使用。
-出力・表示には出典「**国土地理院**」の表記が必要。日本国外は未対応（将来 SRTM 等のフォールバックを検討する余地がある）。
+本プロジェクトは、座標位置に応じて以下のデータソースを切り替えて使用します。
+
+*   **日本国内**: **国土地理院** 標高タイル（dem5a 5mメッシュ優先、dem 10mメッシュフォールバック）
+*   **日本国外 (Web アプリ)**: **Copernicus DEM GLO-30** (Open-Meteo API 経由で取得)
+*   **日本国外 (CLI ツール)**: **Mapzen Skadi SRTM-1** (30m 解像度、AWS S3 パブリックデータより取得・解凍キャッシュ)
+
+データソースの仕様、国内外の判定フロー、および Web アプリと CLI の実運用における使い分けの詳細については、[docs/dem-sources-guide.md](docs/dem-sources-guide.md) を参照してください。
+
+出力・表示には出典「**国土地理院**」および「**Open-Meteo**」または「**AWS Open Data/Mapzen Skadi SRTM**」の表記が必要です。

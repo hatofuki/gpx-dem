@@ -8,8 +8,10 @@ use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::reader::Reader;
 use quick_xml::writer::Writer;
 
-/// 1 タイル = 256x256 グリッド（行優先・row0=北端 / col0=西端）。欠測は NaN。
+/// 1 タイル = 行優先（row0=北端 / col0=西端）。欠測は NaN。
 pub struct Grid {
+    pub width: usize,
+    pub height: usize,
     pub vals: Vec<f32>,
 }
 
@@ -32,18 +34,96 @@ impl Grid {
                 }
             }
         }
-        Grid { vals }
+        Grid {
+            width: Self::SIZE,
+            height: Self::SIZE,
+            vals,
+        }
+    }
+
+    /// SRTM HGT バイナリデータをパースする。
+    pub fn parse_hgt(bytes: &[u8]) -> Result<Grid, String> {
+        let len = bytes.len();
+        let size = match len {
+            25934402 => 3601, // SRTM-1
+            2884802 => 1201,  // SRTM-3
+            _ => return Err(format!("Invalid HGT file size: {len} bytes")),
+        };
+        let mut vals = Vec::with_capacity(size * size);
+        for chunk in bytes.chunks_exact(2) {
+            let val = i16::from_be_bytes([chunk[0], chunk[1]]);
+            if val == -32768 {
+                vals.push(f32::NAN);
+            } else {
+                vals.push(val as f32);
+            }
+        }
+        Ok(Grid {
+            width: size,
+            height: size,
+            vals,
+        })
     }
 
     #[inline]
     fn at(&self, row: i64, col: i64) -> f32 {
-        let n = Self::SIZE as i64;
-        if row < 0 || col < 0 || row >= n || col >= n {
+        let w = self.width as i64;
+        let h = self.height as i64;
+        if row < 0 || col < 0 || row >= h || col >= w {
             return f32::NAN;
         }
-        let idx = (row * n + col) as usize;
+        let idx = (row * w + col) as usize;
         *self.vals.get(idx).unwrap_or(&f32::NAN)
     }
+}
+
+/// 日本国内の判定基準。
+pub fn is_in_japan(lat: f64, lon: f64) -> bool {
+    (20.0..=46.0).contains(&lat) && (122.0..=154.0).contains(&lon)
+}
+
+/// メモリ上のマップから座標（bit表現）で標高を引く供給元。WASM と CLI で共有。
+pub struct MapProvider {
+    pub map: std::collections::HashMap<(u64, u64), f64>,
+}
+
+impl MapProvider {
+    pub fn new(elevations: Vec<(f64, f64, Option<f64>)>) -> Self {
+        let mut map = std::collections::HashMap::new();
+        for (lat, lon, ele) in elevations {
+            if let Some(e) = ele {
+                map.insert((lat.to_bits(), lon.to_bits()), e);
+            }
+        }
+        MapProvider { map }
+    }
+}
+
+impl DemProvider for MapProvider {
+    fn elevation(&self, lat: f64, lon: f64) -> Option<f64> {
+        self.map.get(&(lat.to_bits(), lon.to_bits())).copied()
+    }
+}
+
+/// 座標に対する SRTM タイル名（例: "N35E137"）を得る。
+pub fn srtm_tile_name(lat: f64, lon: f64) -> String {
+    let lat_floor = lat.floor() as i32;
+    let lon_floor = lon.floor() as i32;
+
+    let lat_char = if lat_floor >= 0 { 'N' } else { 'S' };
+    let lat_val = lat_floor.abs();
+
+    let lon_char = if lon_floor >= 0 { 'E' } else { 'W' };
+    let lon_val = lon_floor.abs();
+
+    format!("{}{:02}{}{:03}", lat_char, lat_val, lon_char, lon_val)
+}
+
+/// 座標に対する SRTM S3 タイルパス（例: "N35/N35E137.hgt.gz"）を得る。
+pub fn srtm_tile_path(lat: f64, lon: f64) -> String {
+    let name = srtm_tile_name(lat, lon);
+    let parent = &name[0..3];
+    format!("{}/{}.hgt.gz", parent, name)
 }
 
 /// 緯度経度 → ズーム z における小数タイル座標 `(gx, gy)`（Web メルカトル）。
@@ -56,9 +136,10 @@ pub fn lonlat_frac_tile(lat: f64, lon: f64, z: u32) -> (f64, f64) {
     (gx, gy)
 }
 
-/// タイル内ピクセル座標 `(px=col, py=row)`（[0,256)）でバイリニア内挿。
+/// タイル内ピクセル座標 `(px=col, py=row)`（[0, width/height)）でバイリニア内挿。
 /// 近傍 4 点に NaN が混じる場合は有限値のみで加重平均し、全滅なら None。
 pub fn bilinear(g: &Grid, px: f64, py: f64) -> Option<f64> {
+
     let x0 = px.floor();
     let y0 = py.floor();
     let fx = px - x0;
@@ -482,6 +563,8 @@ mod tests {
     #[test]
     fn bilinear_constant() {
         let g = Grid {
+            width: 256,
+            height: 256,
             vals: vec![10.0; 256 * 256],
         };
         assert!((bilinear(&g, 100.5, 50.2).unwrap() - 10.0).abs() < 1e-9);
@@ -490,6 +573,8 @@ mod tests {
     #[test]
     fn bilinear_skips_nan() {
         let mut g = Grid {
+            width: 256,
+            height: 256,
             vals: vec![5.0; 256 * 256],
         };
         g.vals[0] = f32::NAN; // (row0,col0)
@@ -587,5 +672,23 @@ mod tests {
         let (g, _l) = cumulative(&eles, 3.0);
         // 0→4(=+4 確定) → 6(差2<3 で無視) ... last は 4 のまま、6-4=2<3 → gain=4
         assert!((g - 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_is_in_japan() {
+        assert!(is_in_japan(35.0, 135.0)); // 本州
+        assert!(is_in_japan(20.5, 122.5)); // 南端付近
+        assert!(is_in_japan(45.5, 145.0)); // 北海道
+        assert!(!is_in_japan(51.0, 0.0));   // イギリス
+        assert!(!is_in_japan(-23.0, -46.0)); // 南米
+    }
+
+    #[test]
+    fn test_srtm_naming() {
+        assert_eq!(srtm_tile_name(35.4180, 137.0066), "N35E137");
+        assert_eq!(srtm_tile_path(35.4180, 137.0066), "N35/N35E137.hgt.gz");
+
+        assert_eq!(srtm_tile_name(-23.5, -46.6), "S24W047");
+        assert_eq!(srtm_tile_path(-23.5, -46.6), "S24/S24W047.hgt.gz");
     }
 }

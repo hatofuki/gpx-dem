@@ -1,21 +1,32 @@
-//! `dem-fix` — GPX の標高を国土地理院 DEM で補正する CLI。
+//! `dem-fix` — GPX の標高を国土地理院 DEM（日本国内）および SRTM/Open-Meteo（日本国外）で補正する CLI。
 //!
 //! 例: `dem-fix in.gpx -o out.gpx`
-//! DEM は dem5a(5m, z15) を優先し、無ければ dem(10m=DEM10B, z14) にフォールバック。
-//! 出典: 国土地理院（https://maps.gsi.go.jp/development/ichiran.html）。
+//! 出典: 国土地理院（https://maps.gsi.go.jp/development/ichiran.html）
+//!       AWS Open Data / Mapzen Skadi SRTM
+//!       Open-Meteo API（https://open-meteo.com/）
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 use std::path::PathBuf;
 
 use clap::Parser;
-use gpxdem_core::{bilinear, correct_gpx, lonlat_frac_tile, DemProvider, Grid};
+use flate2::read::GzDecoder;
+use gpxdem_core::{bilinear, correct_gpx, is_in_japan, lonlat_frac_tile, DemProvider, Grid, MapProvider};
 
 type TileKey = (&'static str, u32, u32);
 
+#[derive(clap::ValueEnum, Clone, Debug, Copy, PartialEq, Eq)]
+enum GlobalSource {
+    /// Mapzen Skadi SRTM HGT (30m, オフラインキャッシュ対応)
+    Srtm,
+    /// Open-Meteo Elevation API (30m, Copernicus DEM, オンライン一括取得)
+    OpenMeteo,
+}
+
 #[derive(Parser)]
-#[command(name = "dem-fix", about = "GPX の標高を国土地理院 DEM で補正する")]
+#[command(name = "dem-fix", about = "GPX の標高を国土地理院 DEM および SRTM/Open-Meteo で補正する")]
 struct Args {
     /// 入力 GPX
     input: PathBuf,
@@ -28,6 +39,9 @@ struct Args {
     /// DEM タイルのディスクキャッシュ先（既定: <出力と同じ階層>/.dem-cache）
     #[arg(long)]
     cache: Option<PathBuf>,
+    /// 日本国外の標高データソース
+    #[arg(long, value_enum, default_value_t = GlobalSource::OpenMeteo)]
+    global_source: GlobalSource,
 }
 
 /// 国土地理院 標高タイルの供給元（メモリ＋ディスクキャッシュつき）。
@@ -121,6 +135,187 @@ impl DemProvider for GsiProvider {
     }
 }
 
+/// SRTM 標高データ (.hgt) の供給元（メモリ＋ディスクキャッシュつき）。
+struct SrtmProvider {
+    agent: ureq::Agent,
+    cache_dir: PathBuf,
+    mem: RefCell<HashMap<String, Option<Grid>>>,
+    errors: RefCell<usize>,
+}
+
+impl SrtmProvider {
+    fn new(cache_dir: PathBuf) -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .user_agent("gpxdem-cli/0.1")
+            .build();
+        SrtmProvider {
+            agent,
+            cache_dir,
+            mem: RefCell::new(HashMap::new()),
+            errors: RefCell::new(0),
+        }
+    }
+
+    fn error_count(&self) -> usize {
+        *self.errors.borrow()
+    }
+
+    fn load_tile(&self, name: &str, lat: f64, lon: f64) -> Option<Grid> {
+        let dir = self.cache_dir.join("srtm");
+        let file = dir.join(format!("{name}.hgt"));
+        if let Ok(bytes) = fs::read(&file) {
+            if let Ok(grid) = Grid::parse_hgt(&bytes) {
+                return Some(grid);
+            }
+        }
+
+        let rel_path = gpxdem_core::srtm_tile_path(lat, lon);
+        let url = format!("https://s3.amazonaws.com/elevation-tiles-prod/skadi/{rel_path}");
+        let mut attempt = 0u32;
+        loop {
+            match self.agent.get(&url).call() {
+                Ok(resp) => {
+                    let mut gz_bytes = Vec::new();
+                    if resp.into_reader().read_to_end(&mut gz_bytes).is_err() {
+                        return None;
+                    }
+                    let mut decoder = GzDecoder::new(&gz_bytes[..]);
+                    let mut hgt_bytes = Vec::new();
+                    if decoder.read_to_end(&mut hgt_bytes).is_err() {
+                        return None;
+                    }
+                    let _ = fs::create_dir_all(&dir);
+                    let _ = fs::write(&file, &hgt_bytes);
+                    if let Ok(grid) = Grid::parse_hgt(&hgt_bytes) {
+                        return Some(grid);
+                    }
+                    return None;
+                }
+                Err(ureq::Error::Status(404, _)) => return None,
+                Err(_) if attempt < 2 => {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(300 * attempt as u64));
+                }
+                Err(_) => {
+                    *self.errors.borrow_mut() += 1;
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+impl DemProvider for SrtmProvider {
+    fn elevation(&self, lat: f64, lon: f64) -> Option<f64> {
+        let name = gpxdem_core::srtm_tile_name(lat, lon);
+        if !self.mem.borrow().contains_key(&name) {
+            let grid = self.load_tile(&name, lat, lon);
+            self.mem.borrow_mut().insert(name.clone(), grid);
+        }
+        let mem = self.mem.borrow();
+        if let Some(grid) = mem.get(&name).and_then(|g| g.as_ref()) {
+            let size = grid.width as f64;
+            let west_lon = lon.floor();
+            let north_lat = lat.floor() + 1.0;
+            let px = (lon - west_lon) * (size - 1.0);
+            let py = (north_lat - lat) * (size - 1.0);
+            bilinear(grid, px, py)
+        } else {
+            None
+        }
+    }
+}
+
+/// 日本国内（地理院）と日本国外（SRTM / Open-Meteo）を振り分けるハイブリッド供給元。
+struct HybridProvider {
+    gsi: GsiProvider,
+    srtm: Option<SrtmProvider>,
+    open_meteo: Option<MapProvider>,
+}
+
+impl HybridProvider {
+    fn new(cache_dir: PathBuf, srtm: Option<SrtmProvider>, open_meteo: Option<MapProvider>) -> Self {
+        HybridProvider {
+            gsi: GsiProvider::new(cache_dir),
+            srtm,
+            open_meteo,
+        }
+    }
+
+    fn error_count(&self) -> usize {
+        let srtm_err = self.srtm.as_ref().map(|s| s.error_count()).unwrap_or(0);
+        self.gsi.error_count() + srtm_err
+    }
+}
+
+impl DemProvider for HybridProvider {
+    fn elevation(&self, lat: f64, lon: f64) -> Option<f64> {
+        if is_in_japan(lat, lon) {
+            self.gsi.elevation(lat, lon)
+        } else if let Some(ref srtm) = self.srtm {
+            srtm.elevation(lat, lon)
+        } else if let Some(ref om) = self.open_meteo {
+            om.elevation(lat, lon)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct OpenMeteoReq {
+    latitude: Vec<f64>,
+    longitude: Vec<f64>,
+}
+
+#[derive(serde::Deserialize)]
+struct OpenMeteoResp {
+    elevation: Vec<Option<f64>>,
+}
+
+/// Open-Meteo API から一括で標高値を取得し、MapProvider を構築する。
+fn fetch_open_meteo_elevations(
+    agent: &ureq::Agent,
+    pts: &[(f64, f64)],
+) -> Result<MapProvider, String> {
+    let mut map = HashMap::new();
+    let batch_size = 5000;
+
+    let foreign_pts: Vec<&(f64, f64)> = pts
+        .iter()
+        .filter(|&&(lat, lon)| lat.is_finite() && lon.is_finite() && !is_in_japan(lat, lon))
+        .collect();
+
+    if foreign_pts.is_empty() {
+        return Ok(MapProvider { map });
+    }
+
+    for chunk in foreign_pts.chunks(batch_size) {
+        let lats: Vec<f64> = chunk.iter().map(|&&p| p.0).collect();
+        let lons: Vec<f64> = chunk.iter().map(|&&p| p.1).collect();
+
+        let req = OpenMeteoReq {
+            latitude: lats,
+            longitude: lons,
+        };
+
+        let resp: OpenMeteoResp = agent
+            .post("https://api.open-meteo.com/v1/elevation")
+            .send_json(&req)
+            .map_err(|e| format!("Open-Meteo API リクエストに失敗しました: {e}"))?
+            .into_json()
+            .map_err(|e| format!("Open-Meteo JSONのパースに失敗しました: {e}"))?;
+
+        for (i, &&(lat, lon)) in chunk.iter().enumerate() {
+            if let Some(Some(ele)) = resp.elevation.get(i) {
+                map.insert((lat.to_bits(), lon.to_bits()), *ele);
+            }
+        }
+    }
+
+    Ok(MapProvider { map })
+}
+
 fn main() {
     let args = Args::parse();
     let input = match fs::read_to_string(&args.input) {
@@ -137,8 +332,34 @@ fn main() {
             .join(".dem-cache")
     });
 
-    let provider = GsiProvider::new(cache_dir.clone());
-    eprintln!("DEM 取得中（国土地理院 dem5a→dem10b・キャッシュ {}）…", cache_dir.display());
+    let agent = ureq::AgentBuilder::new()
+        .user_agent("gpxdem-cli/0.1")
+        .build();
+
+    let (srtm, open_meteo) = match args.global_source {
+        GlobalSource::Srtm => {
+            eprintln!(
+                "DEM 取得中（日本国内: 国土地理院 dem5a/dem10b, 日本国外: SRTM・キャッシュ {}）…",
+                cache_dir.display()
+            );
+            (Some(SrtmProvider::new(cache_dir.clone())), None)
+        }
+        GlobalSource::OpenMeteo => {
+            eprintln!(
+                "DEM 取得中（日本国内: 国土地理院 dem5a/dem10b, 日本国外: Open-Meteo API・キャッシュ {}）…",
+                cache_dir.display()
+            );
+            let pts = gpxdem_core::trackpoints(&input);
+            let map_provider = fetch_open_meteo_elevations(&agent, &pts)
+                .map_err(|e| {
+                    eprintln!("警告: Open-Meteo API からの取得に失敗しました ({e})。日本国外は元標高を維持します。");
+                })
+                .unwrap_or_else(|_| MapProvider { map: HashMap::new() });
+            (None, Some(map_provider))
+        }
+    };
+
+    let provider = HybridProvider::new(cache_dir.clone(), srtm, open_meteo);
 
     let res = match correct_gpx(&input, &provider, args.gain_threshold) {
         Ok(r) => r,
@@ -167,7 +388,15 @@ fn main() {
         res.gain_before, res.gain_after, args.gain_threshold
     );
     println!("累積下り : {:.0} m → {:.0} m", res.loss_before, res.loss_after);
-    println!("出典: 国土地理院（標高タイル dem5a / dem10b）");
+    
+    match args.global_source {
+        GlobalSource::Srtm => {
+            println!("出典: 国土地理院（日本国内）、AWS Open Data/Mapzen Skadi SRTM（日本国外）");
+        }
+        GlobalSource::OpenMeteo => {
+            println!("出典: 国土地理院（日本国内）、Open-Meteo / Copernicus DEM（日本国外）");
+        }
+    }
 
     let errs = provider.error_count();
     if errs > 0 {
@@ -175,5 +404,41 @@ fn main() {
             "警告: {errs} 件のタイル取得に失敗しました（瞬断・サーバエラー）。\
              該当範囲の点は未補正です。再実行すれば続きを取得できます（取得済みはキャッシュ再利用）。"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_hgt_srtm3_constant() {
+        let size = 1201;
+        let mut bytes = vec![0u8; size * size * 2];
+        // Set all values to 100m (100 = 0x0064)
+        for chunk in bytes.chunks_exact_mut(2) {
+            chunk[0] = 0x00;
+            chunk[1] = 0x64;
+        }
+
+        let grid = Grid::parse_hgt(&bytes).unwrap();
+        assert_eq!(grid.width, size);
+        assert_eq!(grid.height, size);
+        assert_eq!(grid.vals[0], 100.0);
+        assert_eq!(grid.vals[grid.vals.len() - 1], 100.0);
+    }
+
+    #[test]
+    fn test_parse_hgt_void() {
+        let size = 1201;
+        let mut bytes = vec![0u8; size * size * 2];
+        // Set all values to void -32768 (0x8000)
+        for chunk in bytes.chunks_exact_mut(2) {
+            chunk[0] = 0x80;
+            chunk[1] = 0x00;
+        }
+
+        let grid = Grid::parse_hgt(&bytes).unwrap();
+        assert!(grid.vals[0].is_nan());
     }
 }
